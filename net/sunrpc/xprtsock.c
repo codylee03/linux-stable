@@ -2274,6 +2274,20 @@ static void xs_tcp_shutdown(struct rpc_xprt *xprt)
 
 	if (sock == NULL)
 		return;
+	/*
+	 * The network path of an offline multipath transport is gone, so
+	 * a graceful shutdown would leave the socket in FIN_WAIT1, and the
+	 * transport XPRT_CLOSING (which blocks reconnects), until the FIN
+	 * times out, possibly long after the path is back. Drop the socket
+	 * instead, so that the offline probes can reconnect right away.
+	 * The socket no longer reports its state changes once it is
+	 * dropped, so wake the tasks that wait for a reply on it: they
+	 * then move to another transport.
+	 */
+	if (test_bit(XPRT_OFFLINE, &xprt->state)) {
+		xs_close(xprt);
+		return;
+	}
 	switch (skst) {
 	default:
 		kernel_sock_shutdown(sock, SHUT_RDWR);
@@ -2550,6 +2564,14 @@ static void xs_connect(struct rpc_xprt *xprt, struct rpc_task *task)
 
 		delay = xs_reconnect_delay(xprt);
 		xs_reconnect_backoff(xprt);
+		/*
+		 * An offline multipath transport is only reconnected by the
+		 * rate-limited offline probes, so there is no retry flood to
+		 * hold back. A backoff that grew while the path was down
+		 * would only delay noticing that it is back.
+		 */
+		if (test_bit(XPRT_OFFLINE, &xprt->state))
+			delay = 0;
 
 	} else
 		dprintk("RPC:       xs_connect scheduled xprt %p\n", xprt);

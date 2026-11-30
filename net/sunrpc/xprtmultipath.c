@@ -19,6 +19,10 @@
 #include <linux/sunrpc/addr.h>
 #include <linux/sunrpc/xprtmultipath.h>
 
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+# define RPCDBG_FACILITY	RPCDBG_XPRT
+#endif
+
 typedef struct rpc_xprt *(*xprt_switch_find_xprt_t)(struct list_head *head,
 		const struct rpc_xprt *cur);
 
@@ -57,6 +61,23 @@ void rpc_xprt_switch_add_xprt(struct rpc_xprt_switch *xps,
 	spin_unlock(&xps->xps_lock);
 }
 
+/**
+ * rpc_xprt_switch_add_extra_xprt - Add an additional connection to a switch
+ * @xps: pointer to struct rpc_xprt_switch
+ * @xprt: pointer to struct rpc_xprt
+ *
+ * Like rpc_xprt_switch_add_xprt(), but allows more than one transport
+ * to the same server address (e.g. for the "nconnect" mount option).
+ */
+void rpc_xprt_switch_add_extra_xprt(struct rpc_xprt_switch *xps,
+		struct rpc_xprt *xprt)
+{
+	spin_lock(&xps->xps_lock);
+	if (xps->xps_net == xprt->xprt_net || xps->xps_net == NULL)
+		xprt_switch_add_xprt_locked(xps, xprt);
+	spin_unlock(&xps->xps_lock);
+}
+
 static void xprt_switch_remove_xprt_locked(struct rpc_xprt_switch *xps,
 		struct rpc_xprt *xprt)
 {
@@ -65,6 +86,8 @@ static void xprt_switch_remove_xprt_locked(struct rpc_xprt_switch *xps,
 	xps->xps_nxprts--;
 	if (xps->xps_nxprts == 0)
 		xps->xps_net = NULL;
+	if (test_and_clear_bit(XPRT_OFFLINE, &xprt->state))
+		atomic_dec(&xps->xps_noffline);
 	smp_wmb();
 	list_del_rcu(&xprt->xprt_switch);
 }
@@ -103,6 +126,7 @@ struct rpc_xprt_switch *xprt_switch_alloc(struct rpc_xprt *xprt,
 		spin_lock_init(&xps->xps_lock);
 		kref_init(&xps->xps_kref);
 		xps->xps_nxprts = 0;
+		atomic_set(&xps->xps_noffline, 0);
 		INIT_LIST_HEAD(&xps->xps_xprt_list);
 		xps->xps_iter_ops = &rpc_xprt_iter_singular;
 		xprt_switch_add_xprt_locked(xps, xprt);
@@ -248,7 +272,7 @@ bool __rpc_xprt_switch_has_addr(struct rpc_xprt_switch *xps,
 	head = &xps->xps_xprt_list;
 	list_for_each_entry_rcu(pos, head, xprt_switch) {
 		if (rpc_cmp_addr_port(sap, (struct sockaddr *)&pos->addr)) {
-			pr_info("RPC:   addr %s already in xprt switch\n",
+			dprintk("RPC:   addr %s already in xprt switch\n",
 				pos->address_strings[RPC_DISPLAY_ADDR]);
 			return true;
 		}
@@ -327,12 +351,130 @@ struct rpc_xprt *xprt_switch_find_next_entry_roundrobin(struct list_head *head,
 	return xprt_switch_find_first_entry(head);
 }
 
+#if IS_ENABLED(CONFIG_SUNRPC_MCHANNEL)
+static bool xprt_is_offline(const struct rpc_xprt *xprt)
+{
+	return test_bit(XPRT_OFFLINE, &xprt->state);
+}
+
+/*
+ * Round-robin, but skip over transports that have been marked offline
+ * as long as at least one other transport is still usable. If every
+ * transport is offline, fall back to plain round-robin so that requests
+ * keep retrying (hard mount semantics are preserved).
+ */
+static
+struct rpc_xprt *xprt_iter_next_entry_roundrobin(struct rpc_xprt_iter *xpi)
+{
+	struct rpc_xprt_switch *xps = rcu_dereference(xpi->xpi_xpswitch);
+	struct rpc_xprt *pos, *first = NULL;
+	unsigned int i, n;
+
+	if (xps == NULL)
+		return NULL;
+	if (atomic_read(&xps->xps_noffline) == 0)
+		return xprt_iter_next_entry_multiple(xpi,
+				xprt_switch_find_next_entry_roundrobin);
+
+	n = READ_ONCE(xps->xps_nxprts);
+	for (i = 0; i < n; i++) {
+		pos = xprt_iter_next_entry_multiple(xpi,
+				xprt_switch_find_next_entry_roundrobin);
+		if (pos == NULL)
+			return NULL;
+		if (first == NULL)
+			first = pos;
+		if (!xprt_is_offline(pos))
+			return pos;
+	}
+	return first;
+}
+
+/**
+ * rpc_xprt_switch_has_online - Is there an online transport in the switch?
+ * @xps: pointer to struct rpc_xprt_switch
+ * @exclude: transport to ignore, or NULL
+ *
+ * Returns true if @xps contains at least one transport, other than
+ * @exclude, that has not been marked offline.
+ */
+bool rpc_xprt_switch_has_online(struct rpc_xprt_switch *xps,
+		const struct rpc_xprt *exclude)
+{
+	struct rpc_xprt *pos;
+	bool ret = false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(pos, &xps->xps_xprt_list, xprt_switch) {
+		if (pos != exclude && !xprt_is_offline(pos)) {
+			ret = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return ret;
+}
+
+/**
+ * rpc_xprt_switch_mark_offline - Stop using a transport for new requests
+ * @xps: pointer to struct rpc_xprt_switch
+ * @xprt: transport that appears to have lost its network path
+ *
+ * The transport is only marked offline if another transport in @xps is
+ * still online. Returns true if this call changed the transport state.
+ */
+bool rpc_xprt_switch_mark_offline(struct rpc_xprt_switch *xps,
+		struct rpc_xprt *xprt)
+{
+	bool ret = false;
+
+	spin_lock(&xps->xps_lock);
+	if (!xprt_is_offline(xprt) && rpc_xprt_switch_has_online(xps, xprt)) {
+		WRITE_ONCE(xprt->offline_probe,
+			   jiffies + RPC_XPRT_OFFLINE_PROBE_INTERVAL);
+		set_bit(XPRT_OFFLINE, &xprt->state);
+		atomic_inc(&xps->xps_noffline);
+		ret = true;
+	}
+	spin_unlock(&xps->xps_lock);
+	if (ret)
+		pr_info("RPC:       xprt %s (%s) offline, failing over\n",
+			xprt->address_strings[RPC_DISPLAY_ADDR],
+			xprt->address_strings[RPC_DISPLAY_PROTO]);
+	return ret;
+}
+
+/**
+ * rpc_xprt_switch_mark_online - Allow a transport to be used again
+ * @xps: pointer to struct rpc_xprt_switch
+ * @xprt: transport that has been seen to work
+ */
+void rpc_xprt_switch_mark_online(struct rpc_xprt_switch *xps,
+		struct rpc_xprt *xprt)
+{
+	bool ret = false;
+
+	if (xps == NULL || xprt == NULL)
+		return;
+	spin_lock(&xps->xps_lock);
+	if (test_and_clear_bit(XPRT_OFFLINE, &xprt->state)) {
+		atomic_dec(&xps->xps_noffline);
+		ret = true;
+	}
+	spin_unlock(&xps->xps_lock);
+	if (ret)
+		pr_info("RPC:       xprt %s (%s) back online\n",
+			xprt->address_strings[RPC_DISPLAY_ADDR],
+			xprt->address_strings[RPC_DISPLAY_PROTO]);
+}
+#else
 static
 struct rpc_xprt *xprt_iter_next_entry_roundrobin(struct rpc_xprt_iter *xpi)
 {
 	return xprt_iter_next_entry_multiple(xpi,
 			xprt_switch_find_next_entry_roundrobin);
 }
+#endif /* CONFIG_SUNRPC_MCHANNEL */
 
 static
 struct rpc_xprt *xprt_iter_next_entry_all(struct rpc_xprt_iter *xpi)
