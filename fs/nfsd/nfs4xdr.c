@@ -2219,11 +2219,45 @@ static __be32 nfsd4_encode_fsloc_fsroot(struct xdr_stream *xdr,
 }
 
 /*
+ * Encode one fs_location4 that lists the addresses of this server, for
+ * NFSv4.1+ trunking discovery (RFC 8881, section 11.5). A multipath
+ * client verifies each address with EXCHANGE_ID and then binds a
+ * connection over it to its session.
+ */
+/* Server addresses per fs_locations location (multipath) */
+#define NFSD_MPATH_LOC_SERVERS	8
+
+static __be32 nfsd4_encode_mpath_location(struct xdr_stream *xdr,
+			struct svc_rqst *rqstp, struct svc_export *exp,
+			struct sockaddr_storage *addrs, int naddrs)
+{
+	char str[NFS_MPATH_MAX_ADDRLEN];
+	__be32 *p;
+	int i, len;
+
+	p = xdr_reserve_space(xdr, 4);
+	if (!p)
+		return nfserr_resource;
+	*p++ = cpu_to_be32(naddrs);
+	for (i = 0; i < naddrs; i++) {
+		len = snprintf(str, sizeof(str), "%pISc",
+			       (struct sockaddr *)&addrs[i]);
+		p = xdr_reserve_space(xdr, 4 + XDR_QUADLEN(len) * 4);
+		if (!p)
+			return nfserr_resource;
+		p = xdr_encode_opaque(p, str, len);
+	}
+	/* rootpath: the same file system, at the same path */
+	return nfsd4_encode_fsloc_fsroot(xdr, rqstp, &exp->ex_path);
+}
+
+/*
  *  encode a fs_locations structure
  */
 static __be32 nfsd4_encode_fs_locations(struct xdr_stream *xdr,
 			struct svc_rqst *rqstp, struct svc_export *exp)
 {
+	struct nfsd4_compoundres *resp = rqstp->rq_resp;
 	__be32 status;
 	int i;
 	__be32 *p;
@@ -2232,6 +2266,37 @@ static __be32 nfsd4_encode_fs_locations(struct xdr_stream *xdr,
 	status = nfsd4_encode_fsloc_fsroot(xdr, rqstp, &exp->ex_path);
 	if (status)
 		return status;
+	if (IS_ENABLED(CONFIG_NFSD_MCHANNEL) &&
+	    fslocs->locations_count == 0 && resp->cstate.minorversion > 0) {
+		struct sockaddr_storage *addrs;
+		int naddrs;
+
+		addrs = kcalloc(NFS_MPATH_MAX_ADDRS, sizeof(*addrs),
+				GFP_KERNEL);
+		if (!addrs)
+			return nfserr_jukebox;
+		naddrs = nfsd_mpath_get_addrs(SVC_NET(rqstp), addrs,
+					      NFS_MPATH_MAX_ADDRS);
+		p = xdr_reserve_space(xdr, 4);
+		if (!p) {
+			kfree(addrs);
+			return nfserr_resource;
+		}
+		/*
+		 * Several locations of a few servers each rather than one
+		 * long one: clients may keep only the first few servers of
+		 * a location (Linux keeps NFS4_FS_LOCATION_MAXSERVERS).
+		 */
+		*p++ = cpu_to_be32(DIV_ROUND_UP(naddrs, NFSD_MPATH_LOC_SERVERS));
+		status = 0;
+		for (i = 0; i < naddrs && status == 0;
+		     i += NFSD_MPATH_LOC_SERVERS)
+			status = nfsd4_encode_mpath_location(xdr, rqstp, exp,
+					addrs + i,
+					min(naddrs - i, NFSD_MPATH_LOC_SERVERS));
+		kfree(addrs);
+		return status;
+	}
 	p = xdr_reserve_space(xdr, 4);
 	if (!p)
 		return nfserr_resource;
