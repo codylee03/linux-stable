@@ -8119,9 +8119,6 @@ int nfs4_proc_exchange_id(struct nfs_client *clp, struct rpc_cred *cred)
  * This is an add_xprt_test() test function called from
  * rpc_clnt_setup_test_and_add_xprt.
  *
- * The rpc_xprt_switch is referrenced by rpc_clnt_setup_test_and_add_xprt
- * and is dereferrenced in nfs4_exchange_id_release
- *
  * Upon success, add the new transport to the rpc_clnt
  *
  * @clnt: struct rpc_clnt to get new transport
@@ -8151,6 +8148,8 @@ int nfs4_test_session_trunk(struct rpc_clnt *clnt, struct rpc_xprt *xprt,
 	if (status == 0)
 		status = nfs4_detect_session_trunking(adata->clp,
 				task->tk_msg.rpc_resp, xprt);
+	if (status == 0)
+		rpc_clnt_xprt_switch_add_xprt(clnt, xprt);
 
 	rpc_put_task(task);
 	return status;

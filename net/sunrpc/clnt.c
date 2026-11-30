@@ -2626,7 +2626,9 @@ EXPORT_SYMBOL_GPL(rpc_clnt_test_and_add_xprt);
  *   the rpc_call_done routine.
  *
  * Upon success (return of 1), the test function adds the new
- * transport to the rpc_clnt xprt switch
+ * transport to the rpc_clnt xprt switch. The references to the
+ * rpc_xprt_switch and the rpc_xprt are dropped here once the test
+ * function returns.
  *
  * @clnt: struct rpc_clnt to get the new transport
  * @xps:  the rpc_xprt_switch to hold the new transport
@@ -2666,8 +2668,10 @@ int rpc_clnt_setup_test_and_add_xprt(struct rpc_clnt *clnt,
 	if (status < 0)
 		goto out_err;
 
-	/* rpc_xprt_switch and rpc_xprt are deferrenced by add_xprt_test() */
 	xtest->add_xprt_test(clnt, xprt, xtest->data);
+
+	xprt_put(xprt);
+	xprt_switch_put(xps);
 
 	/* so that rpc_clnt_add_xprt does not call rpc_xprt_switch_add_xprt */
 	return 1;
