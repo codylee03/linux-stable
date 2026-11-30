@@ -180,6 +180,15 @@ struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *cl_init)
 	INIT_LIST_HEAD(&clp->cl_superblocks);
 	clp->cl_rpcclient = ERR_PTR(-EINVAL);
 
+	if (cl_init->multipath &&
+	    (cl_init->multipath->nconnect > 1 || cl_init->multipath->discover)) {
+		err = -ENOMEM;
+		clp->cl_multipath = kmemdup(cl_init->multipath,
+				sizeof(*clp->cl_multipath), GFP_KERNEL);
+		if (!clp->cl_multipath)
+			goto error_cleanup;
+	}
+
 	clp->cl_flags = cl_init->init_flags;
 	clp->cl_proto = cl_init->proto;
 	clp->cl_net = get_net(cl_init->net);
@@ -192,6 +201,7 @@ struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *cl_init)
 	return clp;
 
 error_cleanup:
+	kfree(clp->cl_hostname);
 	put_nfs_version(clp->cl_nfs_mod);
 error_dealloc:
 	kfree(clp);
@@ -255,6 +265,7 @@ void nfs_free_client(struct nfs_client *clp)
 	put_nfs_version(clp->cl_nfs_mod);
 	kfree(clp->cl_hostname);
 	kfree(clp->cl_acceptor);
+	kfree(clp->cl_multipath);
 	kfree(clp);
 }
 EXPORT_SYMBOL_GPL(nfs_free_client);
@@ -638,6 +649,10 @@ struct nfs_client *nfs_init_client(struct nfs_client *clp,
 	 * - RFC 2623, sec 2.3.2
 	 */
 	error = nfs_create_rpc_client(clp, cl_init, RPC_AUTH_UNIX);
+	if (error == 0) {
+		nfs_multipath_add_conns(clp);
+		nfs_multipath_discover_mpath(clp);
+	}
 	nfs_mark_client_ready(clp, error == 0 ? NFS_CS_READY : error);
 	if (error < 0) {
 		nfs_put_client(clp);
@@ -663,6 +678,7 @@ static int nfs_init_server(struct nfs_server *server,
 		.proto = data->nfs_server.protocol,
 		.net = data->net,
 		.timeparms = &timeparms,
+		.multipath = &data->multipath,
 	};
 	struct nfs_client *clp;
 	int error;
