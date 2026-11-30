@@ -23,6 +23,7 @@
 
 #include <net/net_namespace.h>
 #include <net/netns/generic.h>
+#include <linux/nfs_mpath.h>
 
 /* Hash tables for nfs4_clientid state */
 #define CLIENT_HASH_BITS                 4
@@ -115,6 +116,15 @@ struct nfsd_net {
 	 * to '0' which is means that it bases this on the number of threads.
 	 */
 	unsigned int max_connections;
+
+	/* Multipath address advertisement, see multipath.c */
+	spinlock_t		mpath_lock;
+	int			mpath_mode;
+#define NFSD_MPATH_AUTO		0	/* all non-loopback addresses */
+#define NFSD_MPATH_OFF		1	/* advertise nothing */
+#define NFSD_MPATH_LIST		2	/* mpath_addrs[] */
+	unsigned int		mpath_naddrs;
+	struct sockaddr_storage	mpath_addrs[NFS_MPATH_MAX_ADDRS];
 
 	u32 clientid_counter;
 	u32 clverifier_counter;
