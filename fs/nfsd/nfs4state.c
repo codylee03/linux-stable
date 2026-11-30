@@ -1658,6 +1658,71 @@ static void nfsd4_init_conn(struct svc_rqst *rqstp, struct nfsd4_conn *conn, str
 	nfsd4_probe_callback_sync(ses->se_client);
 }
 
+/**
+ * nfsd4_drop_backchannel_conn - stop sending callbacks over a connection
+ * @clp: the client
+ * @xprt: connection whose back channel appears to be dead
+ *
+ * With session trunking a client can bind the back channel to several
+ * connections. When callbacks over one of them fail because its network
+ * path is gone, clear its back channel flag so that the next callback
+ * probe picks another connection.
+ *
+ * Returns true if the flag was cleared and another back channel
+ * connection remains.
+ */
+bool nfsd4_drop_backchannel_conn(struct nfs4_client *clp,
+				 struct svc_xprt *xprt)
+{
+	struct nfsd4_session *s;
+	struct nfsd4_conn *c;
+	bool dropped = false, other = false;
+
+	spin_lock(&clp->cl_lock);
+	list_for_each_entry(s, &clp->cl_sessions, se_perclnt) {
+		list_for_each_entry(c, &s->se_conns, cn_persession) {
+			if (!(c->cn_flags & NFS4_CDFC4_BACK))
+				continue;
+			if (c->cn_xprt == xprt) {
+				c->cn_flags &= ~NFS4_CDFC4_BACK;
+				dropped = true;
+			} else
+				other = true;
+		}
+	}
+	spin_unlock(&clp->cl_lock);
+	return dropped && other;
+}
+
+/*
+ * If the connection of this request is already bound to the session,
+ * update its direction instead of adding a duplicate entry. Returns
+ * true if an existing entry was found.
+ */
+static bool nfsd4_update_existing_conn(struct svc_rqst *rqstp,
+				       struct nfsd4_session *ses, u32 dir)
+{
+	struct nfs4_client *clp = ses->se_client;
+	struct nfsd4_conn *c;
+	bool found = false, changed = false;
+
+	spin_lock(&clp->cl_lock);
+	list_for_each_entry(c, &ses->se_conns, cn_persession) {
+		if (c->cn_xprt != rqstp->rq_xprt)
+			continue;
+		found = true;
+		if ((c->cn_flags ^ dir) & NFS4_CDFC4_BACK)
+			changed = true;
+		c->cn_flags = dir;
+		break;
+	}
+	spin_unlock(&clp->cl_lock);
+	/* We may have gained or lost a callback channel: */
+	if (changed)
+		nfsd4_probe_callback_sync(clp);
+	return found;
+}
+
 static struct nfsd4_conn *alloc_conn_from_crses(struct svc_rqst *rqstp, struct nfsd4_create_session *cses)
 {
 	u32 dir = NFS4_CDFC4_FORE;
@@ -2964,6 +3029,10 @@ __be32 nfsd4_bind_conn_to_session(struct svc_rqst *rqstp,
 	status = nfsd4_map_bcts_dir(&bcts->dir);
 	if (status)
 		goto out;
+	if (nfsd4_update_existing_conn(rqstp, session, bcts->dir)) {
+		status = nfs_ok;
+		goto out;
+	}
 	conn = alloc_conn(rqstp, bcts->dir);
 	status = nfserr_jukebox;
 	if (!conn)
