@@ -209,6 +209,8 @@ struct rpc_xprt {
 	 * Multipath
 	 */
 	struct list_head	xprt_switch;
+	unsigned long		offline_probe;	/* jiffies of next probe of an
+						   offline transport */
 
 	/*
 	 * Connection of transports
@@ -400,6 +402,7 @@ void			xprt_unlock_connect(struct rpc_xprt *, void *);
 #define XPRT_BINDING		(5)
 #define XPRT_CLOSING		(6)
 #define XPRT_CONGESTED		(9)
+#define XPRT_OFFLINE		(11)
 
 static inline void xprt_set_connected(struct rpc_xprt *xprt)
 {

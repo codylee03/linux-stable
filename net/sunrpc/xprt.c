@@ -519,6 +519,25 @@ void xprt_wake_pending_tasks(struct rpc_xprt *xprt, int status)
 }
 EXPORT_SYMBOL_GPL(xprt_wake_pending_tasks);
 
+/*
+ * Is @task free to use any transport of a client that has more than one?
+ */
+static bool xprt_task_multipath(const struct rpc_task *task)
+{
+	struct rpc_clnt *clnt = task->tk_client;
+	struct rpc_xprt_switch *xps;
+	bool ret = false;
+
+	if (clnt == NULL || (task->tk_flags & RPC_TASK_NO_ROUND_ROBIN))
+		return false;
+	rcu_read_lock();
+	xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
+	if (xps != NULL)
+		ret = xps->xps_nxprts > 1;
+	rcu_read_unlock();
+	return ret;
+}
+
 /**
  * xprt_wait_for_buffer_space - wait for transport output buffer to clear
  * @task: task to be put to sleep
@@ -533,7 +552,14 @@ void xprt_wait_for_buffer_space(struct rpc_task *task, rpc_action action)
 	struct rpc_rqst *req = task->tk_rqstp;
 	struct rpc_xprt *xprt = req->rq_xprt;
 
-	task->tk_timeout = RPC_IS_SOFT(task) ? req->rq_timeout : 0;
+	/*
+	 * A hard RPC normally waits for buffer space for as long as it
+	 * takes. If the client has other transports, the network path of
+	 * this one may be dead: time out, so that call_timeout() can probe
+	 * the other paths and fail the request over to one that works.
+	 */
+	task->tk_timeout = (RPC_IS_SOFT(task) || xprt_task_multipath(task)) ?
+				req->rq_timeout : 0;
 	rpc_sleep_on(&xprt->pending, task, action);
 }
 EXPORT_SYMBOL_GPL(xprt_wait_for_buffer_space);

@@ -37,6 +37,7 @@
 #include <linux/sunrpc/rpc_pipe_fs.h>
 #include <linux/sunrpc/metrics.h>
 #include <linux/sunrpc/bc_xprt.h>
+#include <linux/sunrpc/xprtmultipath.h>
 #include <trace/events/sunrpc.h>
 
 #include "sunrpc.h"
@@ -1023,6 +1024,215 @@ void rpc_task_set_client(struct rpc_task *task, struct rpc_clnt *clnt)
 	}
 }
 
+/*
+ * Transport failover support.
+ *
+ * When an RPC client has more than one transport in its rpc_xprt_switch
+ * (session trunking, "nconnect", or additional server addresses), a
+ * transport that has lost its network path is marked XPRT_OFFLINE. The
+ * round-robin iterator skips offline transports, tasks that are stuck on
+ * an offline transport are restarted on another one, and the offline
+ * transport is periodically probed with a NULL ping so that it can
+ * rejoin the switch once its path is repaired.
+ */
+static struct rpc_xprt_switch *rpc_clnt_get_xps(struct rpc_clnt *clnt)
+{
+	struct rpc_xprt_switch *xps;
+
+	rcu_read_lock();
+	xps = xprt_switch_get(rcu_dereference(clnt->cl_xpi.xpi_xpswitch));
+	rcu_read_unlock();
+	return xps;
+}
+
+static void rpc_task_xprt_online(struct rpc_task *task)
+{
+	struct rpc_xprt *xprt = task->tk_xprt;
+	struct rpc_xprt_switch *xps;
+
+	if (likely(xprt == NULL || !test_bit(XPRT_OFFLINE, &xprt->state)))
+		return;
+	if (task->tk_client == NULL)
+		return;
+	xps = rpc_clnt_get_xps(task->tk_client);
+	rpc_xprt_switch_mark_online(xps, xprt);
+	xprt_switch_put(xps);
+}
+
+/*
+ * The other connections to the same server address ("nconnect") use the
+ * same network path, so take them offline too instead of waiting for
+ * each of them to time out on its own.
+ */
+static void rpc_xprt_switch_offline_siblings(struct rpc_xprt_switch *xps,
+					     struct rpc_xprt *xprt)
+{
+	struct rpc_xprt *pos, *sibling;
+
+	for (;;) {
+		sibling = NULL;
+		rcu_read_lock();
+		list_for_each_entry_rcu(pos, &xps->xps_xprt_list, xprt_switch) {
+			if (pos == xprt || test_bit(XPRT_OFFLINE, &pos->state))
+				continue;
+			if (!rpc_cmp_addr((struct sockaddr *)&pos->addr,
+					  (struct sockaddr *)&xprt->addr))
+				continue;
+			sibling = xprt_get(pos);
+			if (sibling)
+				break;
+		}
+		rcu_read_unlock();
+		if (sibling == NULL)
+			return;
+		if (rpc_xprt_switch_mark_offline(xps, sibling))
+			xprt_force_disconnect(sibling);
+		else {
+			/* the last online transport stays online */
+			xprt_put(sibling);
+			return;
+		}
+		xprt_put(sibling);
+	}
+}
+
+/*
+ * rpc_task_failover - move a task off a transport that has lost its path
+ * @task: the RPC task
+ * @mark: true if the caller has just seen a path failure on the transport
+ *
+ * If @mark is set, the task's transport is marked offline (provided that
+ * another transport in the switch is still online), and the other tasks
+ * that are waiting on that transport are kicked so that they notice too.
+ *
+ * If the task's transport is offline, the task's request slot is released
+ * and the task is restarted from call_reserve on another transport. The
+ * NFSv4.1 session slot (if any) is kept by the upper layer, so a request
+ * that was already executed by the server is answered from the reply cache.
+ *
+ * Returns true if the task was moved.
+ */
+static bool rpc_task_failover(struct rpc_task *task, bool mark)
+{
+	struct rpc_clnt *clnt = task->tk_client;
+	struct rpc_xprt *xprt = task->tk_xprt;
+	struct rpc_xprt_switch *xps;
+	bool move;
+
+	if (clnt == NULL || xprt == NULL)
+		return false;
+	if (task->tk_flags & (RPC_TASK_NO_ROUND_ROBIN | RPC_TASK_SOFTCONN))
+		return false;
+	xps = rpc_clnt_get_xps(clnt);
+	if (xps == NULL)
+		return false;
+	if (mark && rpc_xprt_switch_mark_offline(xps, xprt)) {
+		xprt_force_disconnect(xprt);
+		rpc_xprt_switch_offline_siblings(xps, xprt);
+	}
+	move = test_bit(XPRT_OFFLINE, &xprt->state) &&
+		rpc_xprt_switch_has_online(xps, xprt);
+	xprt_switch_put(xps);
+	if (!move)
+		return false;
+
+	dprintk("RPC: %5u moving off offline xprt %s\n", task->tk_pid,
+			xprt->address_strings[RPC_DISPLAY_ADDR]);
+	xprt_release(task);
+	rpc_task_release_transport(task);
+	rpc_task_set_transport(task, clnt);
+	task->tk_status = 0;
+	task->tk_action = call_reserve;
+	return true;
+}
+
+static struct rpc_task *rpc_call_null_helper(struct rpc_clnt *clnt,
+		struct rpc_xprt *xprt, struct rpc_cred *cred, int flags,
+		const struct rpc_call_ops *ops, void *data);
+
+struct rpc_xprt_probe_calldata {
+	struct rpc_xprt_switch *xps;
+	struct rpc_xprt *xprt;
+};
+
+static void rpc_xprt_probe_done(struct rpc_task *task, void *calldata)
+{
+	struct rpc_xprt_probe_calldata *data = calldata;
+
+	if (task->tk_status == 0)
+		rpc_xprt_switch_mark_online(data->xps, data->xprt);
+}
+
+static void rpc_xprt_probe_release(void *calldata)
+{
+	struct rpc_xprt_probe_calldata *data = calldata;
+
+	xprt_put(data->xprt);
+	xprt_switch_put(data->xps);
+	kfree(data);
+}
+
+static const struct rpc_call_ops rpc_xprt_probe_ops = {
+	.rpc_call_done = rpc_xprt_probe_done,
+	.rpc_release = rpc_xprt_probe_release,
+};
+
+/*
+ * Send a NULL ping on at most one offline transport whose probe is due.
+ */
+static void rpc_clnt_probe_offline_xprts(struct rpc_clnt *clnt)
+{
+	struct rpc_xprt_probe_calldata *data;
+	struct rpc_xprt_switch *xps;
+	struct rpc_xprt *pos, *xprt = NULL;
+	struct rpc_cred *cred;
+	struct rpc_task *task;
+	unsigned long next;
+
+	rcu_read_lock();
+	xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
+	if (xps == NULL || atomic_read(&xps->xps_noffline) == 0) {
+		rcu_read_unlock();
+		return;
+	}
+	list_for_each_entry_rcu(pos, &xps->xps_xprt_list, xprt_switch) {
+		if (!test_bit(XPRT_OFFLINE, &pos->state))
+			continue;
+		next = READ_ONCE(pos->offline_probe);
+		if (time_before(jiffies, next))
+			continue;
+		if (cmpxchg(&pos->offline_probe, next,
+			    jiffies + RPC_XPRT_OFFLINE_PROBE_INTERVAL) != next)
+			continue;
+		xprt = xprt_get(pos);
+		if (xprt != NULL)
+			break;
+	}
+	xps = xprt_switch_get(xps);
+	rcu_read_unlock();
+	if (xprt == NULL)
+		goto out;
+
+	data = kmalloc(sizeof(*data), GFP_NOFS);
+	if (data == NULL)
+		goto out;
+	/* the probe task's rpc_release drops these references */
+	data->xps = xps;
+	data->xprt = xprt;
+
+	cred = authnull_ops.lookup_cred(NULL, NULL, 0);
+	task = rpc_call_null_helper(clnt, xprt, cred,
+			RPC_TASK_SOFT | RPC_TASK_SOFTCONN | RPC_TASK_ASYNC,
+			&rpc_xprt_probe_ops, data);
+	put_rpccred(cred);
+	if (!IS_ERR(task))
+		rpc_put_task(task);
+	return;
+out:
+	xprt_put(xprt);
+	xprt_switch_put(xps);
+}
+
 static void
 rpc_task_set_rpc_message(struct rpc_task *task, const struct rpc_message *msg)
 {
@@ -1527,6 +1737,8 @@ call_start(struct rpc_task *task)
 	clnt->cl_stats->rpccnt++;
 	task->tk_action = call_reserve;
 	rpc_task_set_transport(task, clnt);
+	if (!(task->tk_flags & RPC_TASK_NO_ROUND_ROBIN))
+		rpc_clnt_probe_offline_xprts(clnt);
 }
 
 /*
@@ -1884,6 +2096,8 @@ call_connect(struct rpc_task *task)
 			rpc_exit(task, -ENOTCONN);
 			return;
 		}
+		if (rpc_task_failover(task, false))
+			return;
 		xprt_connect(task);
 	}
 }
@@ -1924,16 +2138,22 @@ call_connect_status(struct rpc_task *task)
 					    task->tk_rqstp->rq_connect_cookie);
 		if (RPC_IS_SOFTCONN(task))
 			break;
+		/* try another transport if there is one */
+		if (rpc_task_failover(task, true))
+			return;
 		/* retry with existing socket, after a delay */
 		rpc_delay(task, 3*HZ);
 		/* fall through */
 	case -EAGAIN:
 		/* Check for timeouts before looping back to call_bind */
 	case -ETIMEDOUT:
+		if (status == -ETIMEDOUT && rpc_task_failover(task, true))
+			return;
 		task->tk_action = call_timeout;
 		return;
 	case 0:
 		clnt->cl_stats->netreconn++;
+		rpc_task_xprt_online(task);
 		task->tk_action = call_transmit;
 		return;
 	}
@@ -2155,6 +2375,8 @@ call_status(struct rpc_task *task)
 			rpc_exit(task, status);
 			break;
 		}
+		if (rpc_task_failover(task, true))
+			break;
 		/*
 		 * Delay any retries for 3 seconds, then handle as if it
 		 * were a timeout.
@@ -2204,6 +2426,16 @@ call_timeout(struct rpc_task *task)
 {
 	struct rpc_clnt	*clnt = task->tk_client;
 
+	/*
+	 * Offline transports are otherwise probed only when a new call
+	 * starts. If every path failed, the callers may all be waiting
+	 * here on the one transport that stays online, so probe from here
+	 * too: the first path that comes back takes over at the next major
+	 * timeout.
+	 */
+	if (!(task->tk_flags & RPC_TASK_NO_ROUND_ROBIN))
+		rpc_clnt_probe_offline_xprts(clnt);
+
 	if (xprt_adjust_timeout(task->tk_rqstp) == 0) {
 		dprintk("RPC: %5u call_timeout (minor)\n", task->tk_pid);
 		goto retry;
@@ -2216,6 +2448,12 @@ call_timeout(struct rpc_task *task)
 		rpc_exit(task, -ETIMEDOUT);
 		return;
 	}
+	/*
+	 * A major timeout on one path of a multi-path client: give the
+	 * request another chance on a path that still works.
+	 */
+	if (rpc_task_failover(task, true))
+		return;
 	if (RPC_IS_SOFT(task)) {
 		if (clnt->cl_chatty) {
 			printk(KERN_NOTICE "%s: server %s not responding, timed out\n",
@@ -2261,6 +2499,8 @@ call_decode(struct rpc_task *task)
 	__be32		*p;
 
 	dprint_status(task);
+
+	rpc_task_xprt_online(task);
 
 	if (task->tk_flags & RPC_CALL_MAJORSEEN) {
 		if (clnt->cl_chatty) {
@@ -2750,6 +2990,35 @@ out_put_switch:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(rpc_clnt_add_xprt);
+
+static int rpc_clnt_setup_extra_xprt(struct rpc_clnt *clnt,
+		struct rpc_xprt_switch *xps, struct rpc_xprt *xprt, void *dummy)
+{
+	rpc_xprt_switch_add_extra_xprt(xps, xprt);
+	/* so that rpc_clnt_add_xprt does not call rpc_xprt_switch_add_xprt */
+	return 1;
+}
+
+/**
+ * rpc_clnt_add_extra_xprt - Add another connection to a rpc_clnt
+ * @clnt: pointer to struct rpc_clnt
+ * @xprtargs: pointer to struct xprt_create
+ *
+ * Creates a new transport using the parameters in @xprtargs and adds it
+ * to the transport switch of @clnt, even if a transport to the same
+ * server address already exists. The new transport is connected lazily
+ * when it is first used.
+ */
+int rpc_clnt_add_extra_xprt(struct rpc_clnt *clnt,
+		struct xprt_create *xprtargs)
+{
+	int ret;
+
+	ret = rpc_clnt_add_xprt(clnt, xprtargs, rpc_clnt_setup_extra_xprt,
+				NULL);
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(rpc_clnt_add_extra_xprt);
 
 struct connect_timeout_data {
 	unsigned long connect_timeout;

@@ -9,12 +9,16 @@
 #ifndef _NET_SUNRPC_XPRTMULTIPATH_H
 #define _NET_SUNRPC_XPRTMULTIPATH_H
 
+/* How often an offline transport is probed for recovery */
+#define RPC_XPRT_OFFLINE_PROBE_INTERVAL	(5 * HZ)
+
 struct rpc_xprt_iter_ops;
 struct rpc_xprt_switch {
 	spinlock_t		xps_lock;
 	struct kref		xps_kref;
 
 	unsigned int		xps_nxprts;
+	atomic_t		xps_noffline;
 	struct list_head	xps_xprt_list;
 
 	struct net *		xps_net;
@@ -48,7 +52,16 @@ extern void rpc_xprt_switch_set_roundrobin(struct rpc_xprt_switch *xps);
 
 extern void rpc_xprt_switch_add_xprt(struct rpc_xprt_switch *xps,
 		struct rpc_xprt *xprt);
+extern void rpc_xprt_switch_add_extra_xprt(struct rpc_xprt_switch *xps,
+		struct rpc_xprt *xprt);
 extern void rpc_xprt_switch_remove_xprt(struct rpc_xprt_switch *xps,
+		struct rpc_xprt *xprt);
+
+extern bool rpc_xprt_switch_has_online(struct rpc_xprt_switch *xps,
+		const struct rpc_xprt *exclude);
+extern bool rpc_xprt_switch_mark_offline(struct rpc_xprt_switch *xps,
+		struct rpc_xprt *xprt);
+extern void rpc_xprt_switch_mark_online(struct rpc_xprt_switch *xps,
 		struct rpc_xprt *xprt);
 
 extern void xprt_iter_init(struct rpc_xprt_iter *xpi,
