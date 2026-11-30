@@ -836,13 +836,58 @@ static void nfsd4_mark_cb_fault(struct nfs4_client *clp, int reason)
 	warn_no_callback_path(clp, reason);
 }
 
+static bool nfsd4_cb_network_error(int status)
+{
+	switch (status) {
+	case -ETIMEDOUT:
+	case -EIO:
+	case -ENOTCONN:
+	case -ECONNRESET:
+	case -ECONNREFUSED:
+	case -ECONNABORTED:
+	case -EPIPE:
+	case -EHOSTDOWN:
+	case -EHOSTUNREACH:
+	case -ENETDOWN:
+	case -ENETUNREACH:
+		return true;
+	}
+	return false;
+}
+
+/*
+ * A callback over a session back channel failed without a reply. If the
+ * client has bound the back channel to more than one connection (session
+ * trunking), stop using the failed one and re-probe, so that callbacks
+ * move to a connection whose network path still works.
+ *
+ * Returns true if another connection will be tried.
+ */
+static bool nfsd4_cb_try_other_conn(struct nfs4_client *clp, int status)
+{
+	struct svc_xprt *xprt = clp->cl_cb_conn.cb_xprt;
+
+	if (!IS_ENABLED(CONFIG_NFSD_MCHANNEL) ||
+	    clp->cl_minorversion == 0 || xprt == NULL ||
+	    !nfsd4_cb_network_error(status))
+		return false;
+	if (!nfsd4_drop_backchannel_conn(clp, xprt))
+		return false;
+	dprintk("NFSD: callback path failed (%d), trying another "
+		"connection\n", status);
+	nfsd4_probe_callback(clp);
+	return true;
+}
+
 static void nfsd4_cb_probe_done(struct rpc_task *task, void *calldata)
 {
 	struct nfs4_client *clp = container_of(calldata, struct nfs4_client, cl_cb_null);
 
-	if (task->tk_status)
+	if (task->tk_status) {
+		if (nfsd4_cb_try_other_conn(clp, task->tk_status))
+			return;
 		nfsd4_mark_cb_down(clp, task->tk_status);
-	else
+	} else
 		clp->cl_cb_state = NFSD4_CB_UP;
 }
 
@@ -926,6 +971,7 @@ static bool nfsd4_cb_sequence_done(struct rpc_task *task, struct nfsd4_callback 
 {
 	struct nfs4_client *clp = cb->cb_clp;
 	struct nfsd4_session *session = clp->cl_cb_session;
+	bool restart = false;
 	bool ret = true;
 
 	if (!clp->cl_minorversion) {
@@ -962,6 +1008,17 @@ static bool nfsd4_cb_sequence_done(struct rpc_task *task, struct nfsd4_callback 
 		++session->se_cb_seq_nr;
 		/* Fall through */
 	case 1:
+		/*
+		 * No reply. If the back channel connection is dead and
+		 * there is another one, resend the callback over that.
+		 */
+		if (cb->cb_seq_status == 1 &&
+		    nfsd4_cb_try_other_conn(clp, task->tk_status)) {
+			restart = true;
+			ret = false;
+			break;
+		}
+		/* Fall through */
 	case -NFS4ERR_BADSESSION:
 		nfsd4_mark_cb_fault(cb->cb_clp, cb->cb_seq_status);
 		ret = false;
@@ -991,7 +1048,7 @@ static bool nfsd4_cb_sequence_done(struct rpc_task *task, struct nfsd4_callback 
 	dprintk("%s: freed slot, new seqid=%d\n", __func__,
 		clp->cl_cb_session->se_cb_seq_nr);
 
-	if (task->tk_flags & RPC_TASK_KILLED)
+	if (restart || (task->tk_flags & RPC_TASK_KILLED))
 		goto need_restart;
 out:
 	return ret;

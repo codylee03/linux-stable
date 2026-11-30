@@ -91,7 +91,9 @@ config NFSD_MCHANNEL
 	  This option lets the NFS server advertise its network addresses
 	  to mchannel clients: through the fs_locations attribute for
 	  NFSv4.1 and later, and through the NFS_MPATH side-band program
-	  for NFSv3 and NFSv4.0. The advertised addresses are controlled by
+	  for NFSv3 and NFSv4.0. It also moves the NFSv4.1 back channel to
+	  another connection of the session when the network path of the
+	  current one is lost. The advertised addresses are controlled by
 	  /proc/fs/nfsd/multipath_addrs. See
 	  <file:Documentation/filesystems/nfs/nfs-multipath.txt>.
 
