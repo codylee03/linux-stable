@@ -1,0 +1,83 @@
+NFS multipath / NIC failover test
+=================================
+
+A single QEMU VM runs knfsd in the root network namespace and the NFS
+client in a separate network namespace. Two veth pairs are the two
+network paths (10.0.1.0/24 and 10.0.2.0/24). For each NFS version the
+test:
+
+  1. checks that a plain mount still works;
+  2. mounts with "mchannel,nconnect=2,timeo=50,retrans=1" and checks
+     that the client found the server's second address (4 transports);
+  3. runs a writer, takes path A down (the server end of the veth, so the
+     client end keeps its routes, like a cable pull), and reports the
+     longest pause between successful writes;
+  4. for NFSv4.1/4.2, triggers a delegation recall from the server while
+     path A is down;
+  5. brings path A back and checks that its transports come back online,
+     that no write failed, and that the data on the server matches.
+
+Kernel config needs, in addition to x86_64_defconfig: NFS_FS, NFS_V3,
+NFS_V4, NFS_V4_1, NFS_V4_2, NFSD, NFSD_V3, NFSD_V4, VETH, NET_NS,
+BLK_DEV_INITRD, DEVTMPFS.
+
+  ./build_initramfs.sh
+  ./run.sh /path/to/bzImage 3,4.0,4.1,4.2 log.txt
+  grep '###' log.txt
+
+The optional fourth argument replaces the "timeo=50,retrans=1" part of
+the mount options of step 2, e.g. "timeo=600,retrans=2".
+
+Two VMs with emulated NICs
+--------------------------
+
+run2vm.sh boots a server VM and a client VM. Each has a virtio-net NIC
+(path A, 10.0.1.0/24) and an e1000 NIC (path B, 10.0.2.0/24), and the
+NICs are joined by QEMU socket netdevs. Cables are pulled with the QEMU
+monitor command "set_link", so the guest drivers see a carrier loss as
+with a real NIC. For each NFS version the client mounts with mchannel,
+runs a writer, and
+
+  1. pulls its own path A cable for 45 seconds (local NIC failure);
+  2. pulls the server's path B cable for 45 seconds (remote failure: the
+     client's NIC stays up);
+
+then reports the longest pause between writes during each failure,
+checks that all paths come back online, that no write failed, and that
+the data read back after a remount matches.
+
+  ./build_initramfs.sh
+  ./run2vm.sh /path/to/bzImage 3,4.0,4.1,4.2 log2vm
+  grep '###' log2vm-client.txt
+
+A fifth argument selects other scenarios (comma separated, one boot runs
+them in order for each version; the default is "basic", described above):
+
+  allfail  cut both client cables at once for 60 seconds, then restore
+           them; then cut path A, 20 seconds later path B, and bring back
+           only path A for 30 seconds. Writes must stop without errors
+           and resume once a path is back.
+  flap     path A goes down and up every 2 seconds, 15 times; then paths
+           A and B go down in turn, 10 times, each 1 second after the
+           other came back.
+  load     "basic" while busy loops keep every CPU of both VMs busy.
+  mem      "basic" while a filled tmpfs leaves the client about 48 MB and
+           the server about 64 MB of available memory.
+
+  ./run2vm.sh /path/to/bzImage 3,4.0,4.1,4.2 log-flap timeo=50,retrans=1 flap
+
+Two more scenarios measure the RPC switchover and are meant for four NICs
+per VM (NICS=4 adds a second virtio-net NIC, path C, and an e1000e NIC,
+path D; NCONN sets nconnect, so NICS=4 NCONN=4 gives 16 connections):
+
+  switch   pull one client NIC, one server NIC, two client NICs at once
+           and three server NICs at once (30 seconds each). For each,
+           report when the client took the path offline, the longest
+           pause between completed writes (10 ms resolution) next to the
+           normal one, and how many transports carried RPCs meanwhile.
+  oom      "switch" while both VMs are out of memory: a tmpfs fill leaves
+           about 32 MB and memhog, restarted after every OOM kill, takes
+           the rest. The writer is exempt from the OOM killer.
+
+  NICS=4 NCONN=4 ./run2vm.sh /path/to/bzImage 3,4.0,4.1,4.2 log-sw \
+      timeo=50,retrans=1 switch
