@@ -570,6 +570,19 @@ static void nfs4_destroy_session_slot_tables(struct nfs4_session *session)
 	nfs4_shutdown_slot_table(&session->bc_slot_table);
 }
 
+static int nfs4_destroy_xprt_backchannel(struct rpc_clnt *clnt,
+					 struct rpc_xprt *xprt, void *data)
+{
+	struct rpc_xprt *main_xprt = data;
+
+	/* Additional multipath transports set up by nfs4client.c */
+	if (xprt != main_xprt && xprt->bc_serv) {
+		xprt_destroy_backchannel(xprt, NFS41_BC_MIN_CALLBACKS);
+		xprt->bc_serv = NULL;
+	}
+	return 0;
+}
+
 void nfs4_destroy_session(struct nfs4_session *session)
 {
 	struct rpc_xprt *xprt;
@@ -585,6 +598,8 @@ void nfs4_destroy_session(struct nfs4_session *session)
 	rcu_read_unlock();
 	dprintk("%s Destroy backchannel for xprt %p\n",
 		__func__, xprt);
+	rpc_clnt_iterate_for_each_xprt(session->clp->cl_rpcclient,
+			nfs4_destroy_xprt_backchannel, xprt);
 	xprt_destroy_backchannel(xprt, NFS41_BC_MIN_CALLBACKS);
 	nfs4_destroy_session_slot_tables(session);
 	kfree(session);

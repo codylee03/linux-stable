@@ -21,6 +21,7 @@ struct nfs_server;
 struct nfs4_minor_version_ops;
 struct nfs41_server_scope;
 struct nfs41_impl_id;
+struct nfs_multipath;
 
 /*
  * The nfs_client identifies our client state to the server.
@@ -53,6 +54,7 @@ struct nfs_client {
 	struct list_head	cl_superblocks;	/* List of nfs_server structs */
 
 	struct rpc_clnt *	cl_rpcclient;
+	struct nfs_multipath *	cl_multipath;	/* nconnect / trunkaddr */
 	const struct nfs_rpc_ops *rpc_ops;	/* NFS protocol vector */
 	int			cl_proto;	/* Network transport protocol */
 	struct nfs_subversion *	cl_nfs_mod;	/* pointer to nfs version module */

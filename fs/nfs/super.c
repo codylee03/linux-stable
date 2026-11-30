@@ -90,6 +90,7 @@ enum {
 	Opt_resvport, Opt_noresvport,
 	Opt_fscache, Opt_nofscache,
 	Opt_migration, Opt_nomigration,
+	Opt_mchannel, Opt_nomchannel,
 
 	/* Mount options that take integer arguments */
 	Opt_port,
@@ -102,6 +103,7 @@ enum {
 	Opt_mountport,
 	Opt_mountvers,
 	Opt_minorversion,
+	Opt_nconnect,
 
 	/* Mount options that take string arguments */
 	Opt_nfsvers,
@@ -151,6 +153,10 @@ static const match_table_t nfs_mount_option_tokens = {
 	{ Opt_nofscache, "nofsc" },
 	{ Opt_migration, "migration" },
 	{ Opt_nomigration, "nomigration" },
+#if IS_ENABLED(CONFIG_NFS_MCHANNEL)
+	{ Opt_mchannel, "mchannel" },
+	{ Opt_nomchannel, "nomchannel" },
+#endif
 
 	{ Opt_port, "port=%s" },
 	{ Opt_rsize, "rsize=%s" },
@@ -167,6 +173,9 @@ static const match_table_t nfs_mount_option_tokens = {
 	{ Opt_mountport, "mountport=%s" },
 	{ Opt_mountvers, "mountvers=%s" },
 	{ Opt_minorversion, "minorversion=%s" },
+#if IS_ENABLED(CONFIG_NFS_MCHANNEL)
+	{ Opt_nconnect, "nconnect=%s" },
+#endif
 
 	{ Opt_nfsvers, "nfsvers=%s" },
 	{ Opt_nfsvers, "vers=%s" },
@@ -677,6 +686,13 @@ static void nfs_show_mount_options(struct seq_file *m, struct nfs_server *nfss,
 
 	seq_printf(m, ",timeo=%lu", 10U * nfss->client->cl_timeout->to_initval / HZ);
 	seq_printf(m, ",retrans=%u", nfss->client->cl_timeout->to_retries);
+	if (clp->cl_multipath) {
+		if (clp->cl_multipath->nconnect > 1)
+			seq_printf(m, ",nconnect=%u",
+				   clp->cl_multipath->nconnect);
+		if (clp->cl_multipath->discover)
+			seq_printf(m, ",mchannel");
+	}
 	seq_printf(m, ",sec=%s", nfs_pseudoflavour_to_name(nfss->client->cl_auth->au_flavor));
 
 	if (version != 4)
@@ -1334,6 +1350,12 @@ static int nfs_parse_mount_options(char *raw,
 		case Opt_nomigration:
 			mnt->options &= ~NFS_OPTION_MIGRATION;
 			break;
+		case Opt_mchannel:
+			mnt->multipath.discover = true;
+			break;
+		case Opt_nomchannel:
+			mnt->multipath.discover = false;
+			break;
 
 		/*
 		 * options that take numeric values
@@ -1368,6 +1390,12 @@ static int nfs_parse_mount_options(char *raw,
 			if (nfs_get_option_ul_bound(args, &option, 0, INT_MAX))
 				goto out_invalid_value;
 			mnt->retrans = option;
+			break;
+		case Opt_nconnect:
+			if (nfs_get_option_ul_bound(args, &option, 1,
+						    NFS_MAX_CONNECTIONS))
+				goto out_invalid_value;
+			mnt->multipath.nconnect = option;
 			break;
 		case Opt_acregmin:
 			if (nfs_get_option_ul(args, &option))

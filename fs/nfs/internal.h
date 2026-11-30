@@ -9,6 +9,7 @@
 #include <linux/crc32.h>
 #include <linux/nfs_page.h>
 #include <linux/wait_bit.h>
+#include <linux/nfs_mpath.h>
 
 #define NFS_MS_MASK (SB_RDONLY|SB_NOSUID|SB_NODEV|SB_NOEXEC|SB_SYNCHRONOUS)
 
@@ -71,6 +72,39 @@ struct nfs_clone_mount {
  */
 #define NFS_MAX_READDIR_PAGES 8
 
+/* Maximum number of connections per server address ("nconnect") */
+#define NFS_MAX_CONNECTIONS	16
+/*
+ * Multipath discovery considers up to NFS_MPATH_MAX_ADDRS advertised
+ * server addresses, in order, and adds paths to at most
+ * NFS_MAX_TRUNK_ADDRS of them that pass the trunking test.
+ */
+#define NFS_MAX_TRUNK_ADDRS	8
+
+/*
+ * Multipath settings of an nfs_client: "nconnect" connections to each
+ * server address and, with the "mchannel" mount option, additional
+ * server addresses that the server advertises during the session
+ * (NFSv4.1+: fs_locations; NFSv3/v4.0: the NFS_MPATH side-band program).
+ */
+struct nfs_multipath {
+	unsigned int		nconnect;
+	bool			discover;
+	unsigned long		flags;
+#define NFS_MPATH_DISCOVERED	0	/* discovery has run */
+};
+
+/* Server addresses returned by multipath discovery */
+struct nfs_mpath_addrs {
+	unsigned int		naddrs;
+	unsigned int		primary_speed;	/* Mbit/s, 0 if unknown */
+	struct {
+		struct sockaddr_storage	address;
+		size_t			addrlen;
+		unsigned int		speed;	/* Mbit/s, 0 if unknown */
+	} addrs[NFS_MPATH_MAX_ADDRS];
+};
+
 struct nfs_client_initdata {
 	unsigned long init_flags;
 	const char *hostname;			/* Hostname of the server */
@@ -83,6 +117,7 @@ struct nfs_client_initdata {
 	u32 minorversion;
 	struct net *net;
 	const struct rpc_timeout *timeparms;
+	const struct nfs_multipath *multipath;
 };
 
 /*
@@ -123,6 +158,8 @@ struct nfs_parsed_mount_data {
 		unsigned short		protocol;
 	} nfs_server;
 
+	struct nfs_multipath	multipath;
+
 	struct security_mnt_opts lsm_opts;
 	struct net		*net;
 };
@@ -158,6 +195,27 @@ extern const struct rpc_program nfs_program;
 extern void nfs_clients_init(struct net *net);
 extern struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *);
 int nfs_create_rpc_client(struct nfs_client *, const struct nfs_client_initdata *, rpc_authflavor_t);
+#if IS_ENABLED(CONFIG_NFS_MCHANNEL)
+void nfs_multipath_add_conns(struct nfs_client *clp);
+void nfs_multipath_add_addrs(struct nfs_client *clp,
+		const struct nfs_mpath_addrs *addrs,
+		int (*trunk_test)(struct rpc_clnt *, struct rpc_xprt *, void *),
+		void *trunk_data);
+int nfs_multipath_add_addr_str(struct nfs_client *clp,
+		struct nfs_mpath_addrs *addrs, const char *str, size_t len,
+		unsigned int speed);
+void nfs_multipath_discover_mpath(struct nfs_client *clp);
+void nfs_multipath_get_speeds(struct nfs_client *clp,
+		struct nfs_mpath_addrs *addrs);
+#else
+static inline void nfs_multipath_add_conns(struct nfs_client *clp)
+{
+}
+
+static inline void nfs_multipath_discover_mpath(struct nfs_client *clp)
+{
+}
+#endif /* CONFIG_NFS_MCHANNEL */
 struct nfs_client *nfs_get_client(const struct nfs_client_initdata *);
 int nfs_probe_fsinfo(struct nfs_server *server, struct nfs_fh *, struct nfs_fattr *);
 void nfs_server_insert_lists(struct nfs_server *);

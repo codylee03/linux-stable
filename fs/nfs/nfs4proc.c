@@ -7398,6 +7398,48 @@ static int _nfs41_proc_get_locations(struct inode *inode,
 	return status;
 }
 
+/**
+ * nfs41_proc_fs_locations_fh - retrieve the fs_locations of a filehandle
+ * @server: nfs_server the filehandle belongs to
+ * @fh: filehandle (e.g. the export root)
+ * @locations: result of query
+ * @page: buffer
+ *
+ * Used for multipath discovery, before an inode exists for @fh.
+ */
+int nfs41_proc_fs_locations_fh(struct nfs_server *server,
+			       const struct nfs_fh *fh,
+			       struct nfs4_fs_locations *locations,
+			       struct page *page)
+{
+	u32 bitmask[2] = {
+		[0] = FATTR4_WORD0_FSID | FATTR4_WORD0_FS_LOCATIONS,
+	};
+	struct nfs4_fs_locations_arg args = {
+		.fh		= fh,
+		.page		= page,
+		.bitmask	= bitmask,
+		.migration	= 1,		/* skip LOOKUP */
+	};
+	struct nfs4_fs_locations_res res = {
+		.fs_locations	= locations,
+		.migration	= 1,
+	};
+	struct rpc_message msg = {
+		.rpc_proc	= &nfs4_procedures[NFSPROC4_CLNT_FS_LOCATIONS],
+		.rpc_argp	= &args,
+		.rpc_resp	= &res,
+	};
+
+	nfs_fattr_init(&locations->fattr);
+	locations->server = server;
+	locations->nlocations = 0;
+
+	nfs4_init_sequence(&args.seq_args, &res.seq_res, 0, 1);
+	return nfs4_call_sync_sequence(server->client, server, &msg,
+				       &args.seq_args, &res.seq_res);
+}
+
 #endif	/* CONFIG_NFS_V4_1 */
 
 /**
@@ -7719,8 +7761,12 @@ int nfs4_proc_bind_one_conn_to_session(struct rpc_clnt *clnt,
 	if (!(clp->cl_session->flags & SESSION4_BACK_CHAN))
 		args.dir = NFS4_CDFC4_FORE;
 
-	/* Do not set the backchannel flag unless this is clnt->cl_xprt */
-	if (xprt != rcu_access_pointer(clnt->cl_xprt))
+	/*
+	 * Do not set the backchannel flag unless this is clnt->cl_xprt,
+	 * or an additional transport that was set up to service callbacks
+	 * (see nfs41_init_multipath_backchannel()).
+	 */
+	if (xprt != rcu_access_pointer(clnt->cl_xprt) && !xprt->bc_serv)
 		args.dir = NFS4_CDFC4_FORE;
 
 	task = rpc_run_task(&task_setup_data);
@@ -7754,6 +7800,9 @@ int nfs4_proc_bind_one_conn_to_session(struct rpc_clnt *clnt,
 struct rpc_bind_conn_calldata {
 	struct nfs_client *clp;
 	struct rpc_cred *cred;
+	bool skip_main;
+	bool bound;
+	int status;
 };
 
 static int
@@ -7762,18 +7811,65 @@ nfs4_proc_bind_conn_to_session_callback(struct rpc_clnt *clnt,
 		void *calldata)
 {
 	struct rpc_bind_conn_calldata *p = calldata;
+	int status;
 
-	return nfs4_proc_bind_one_conn_to_session(clnt, xprt, p->clp, p->cred);
+	if (p->skip_main && xprt == rcu_access_pointer(clnt->cl_xprt))
+		return 0;
+	/* Don't wait for a transport whose network path is down */
+	if (test_bit(XPRT_OFFLINE, &xprt->state))
+		return 0;
+	status = nfs4_proc_bind_one_conn_to_session(clnt, xprt, p->clp,
+			p->cred);
+	switch (status) {
+	case 0:
+		p->bound = true;
+		break;
+	case -NFS4ERR_BADSESSION:
+	case -NFS4ERR_DEADSESSION:
+		/* The whole session needs recovery: stop here */
+		return status;
+	default:
+		/*
+		 * One unreachable transport must not stop the others,
+		 * which may be the only paths left to the server.
+		 */
+		p->status = status;
+	}
+	return 0;
 }
 
-int nfs4_proc_bind_conn_to_session(struct nfs_client *clp, struct rpc_cred *cred)
+static int __nfs4_proc_bind_conn_to_session(struct nfs_client *clp,
+		struct rpc_cred *cred, bool skip_main)
 {
 	struct rpc_bind_conn_calldata data = {
 		.clp = clp,
 		.cred = cred,
+		.skip_main = skip_main,
 	};
-	return rpc_clnt_iterate_for_each_xprt(clp->cl_rpcclient,
+	int ret;
+
+	ret = rpc_clnt_iterate_for_each_xprt(clp->cl_rpcclient,
 			nfs4_proc_bind_conn_to_session_callback, &data);
+	if (ret)
+		return ret;
+	if (!data.bound)
+		return data.status;
+	return 0;
+}
+
+int nfs4_proc_bind_conn_to_session(struct nfs_client *clp, struct rpc_cred *cred)
+{
+	return __nfs4_proc_bind_conn_to_session(clp, cred, false);
+}
+
+/*
+ * Bind the additional transports of a multipath client to its session,
+ * so that every path can carry both the fore and the back channel.
+ */
+int nfs4_proc_bind_extra_conns_to_session(struct nfs_client *clp,
+		struct rpc_cred *cred)
+{
+	return __nfs4_proc_bind_conn_to_session(clp, cred, true);
 }
 
 /*
