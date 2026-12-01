@@ -832,6 +832,12 @@ static void xs_error_report(struct sock *sk)
 	dprintk("RPC:       xs_error_report client %p, error=%d...\n",
 			xprt, -err);
 	trace_rpc_socket_error(xprt, sk->sk_socket, err);
+	/*
+	 * The TCP user timeout or keepalive gave up on the peer: the
+	 * network path is dead, as opposed to a slow server.
+	 */
+	if (err == -ETIMEDOUT)
+		set_bit(XPRT_PATH_DEAD, &xprt->state);
 	xprt_wake_pending_tasks(xprt, err);
  out:
 	read_unlock_bh(&sk->sk_callback_lock);
@@ -1608,6 +1614,7 @@ static void xs_tcp_state_change(struct sock *sk)
 			transport->tcp_flags =
 				TCP_RCV_COPY_FRAGHDR | TCP_RCV_COPY_XID;
 			xprt->connect_cookie++;
+			clear_bit(XPRT_PATH_DEAD, &xprt->state);
 			clear_bit(XPRT_SOCK_CONNECTING, &transport->sock_state);
 			xprt_clear_connecting(xprt);
 
@@ -2304,15 +2311,29 @@ static void xs_tcp_set_socket_timeouts(struct rpc_xprt *xprt,
 {
 	struct sock_xprt *transport = container_of(xprt, struct sock_xprt, xprt);
 	unsigned int keepidle;
+	unsigned int keepintvl;
 	unsigned int keepcnt;
 	unsigned int opt_on = 1;
 	unsigned int timeo;
 
 	spin_lock_bh(&xprt->transport_lock);
-	keepidle = DIV_ROUND_UP(xprt->timeout->to_initval, HZ);
-	keepcnt = xprt->timeout->to_retries + 1;
-	timeo = jiffies_to_msecs(xprt->timeout->to_initval) *
-		(xprt->timeout->to_retries + 1);
+	if (xprt->path_timeout) {
+		/*
+		 * Declare the path dead after path_timeout msecs, whether
+		 * data is outstanding (user timeout) or the connection is
+		 * idle (keepalive: idle for half of it, then two probes).
+		 */
+		timeo = xprt->path_timeout;
+		keepidle = DIV_ROUND_UP(timeo, 2 * MSEC_PER_SEC);
+		keepintvl = DIV_ROUND_UP(timeo, 4 * MSEC_PER_SEC);
+		keepcnt = 2;
+	} else {
+		keepidle = DIV_ROUND_UP(xprt->timeout->to_initval, HZ);
+		keepintvl = keepidle;
+		keepcnt = xprt->timeout->to_retries + 1;
+		timeo = jiffies_to_msecs(xprt->timeout->to_initval) *
+			(xprt->timeout->to_retries + 1);
+	}
 	clear_bit(XPRT_SOCK_UPD_TIMEOUT, &transport->sock_state);
 	spin_unlock_bh(&xprt->transport_lock);
 
@@ -2322,7 +2343,7 @@ static void xs_tcp_set_socket_timeouts(struct rpc_xprt *xprt,
 	kernel_setsockopt(sock, SOL_TCP, TCP_KEEPIDLE,
 			(char *)&keepidle, sizeof(keepidle));
 	kernel_setsockopt(sock, SOL_TCP, TCP_KEEPINTVL,
-			(char *)&keepidle, sizeof(keepidle));
+			(char *)&keepintvl, sizeof(keepintvl));
 	kernel_setsockopt(sock, SOL_TCP, TCP_KEEPCNT,
 			(char *)&keepcnt, sizeof(keepcnt));
 
@@ -2355,6 +2376,17 @@ static void xs_tcp_set_connect_timeout(struct rpc_xprt *xprt,
 		xprt->timeout = &transport->tcp_timeout;
 		xprt->connect_timeout = connect_timeout;
 	}
+	set_bit(XPRT_SOCK_UPD_TIMEOUT, &transport->sock_state);
+	spin_unlock_bh(&xprt->transport_lock);
+}
+
+static void xs_tcp_set_path_timeout(struct rpc_xprt *xprt,
+		unsigned int path_timeout)
+{
+	struct sock_xprt *transport = container_of(xprt, struct sock_xprt, xprt);
+
+	spin_lock_bh(&xprt->transport_lock);
+	xprt->path_timeout = path_timeout;
 	set_bit(XPRT_SOCK_UPD_TIMEOUT, &transport->sock_state);
 	spin_unlock_bh(&xprt->transport_lock);
 }
@@ -2853,6 +2885,7 @@ static const struct rpc_xprt_ops xs_tcp_ops = {
 	.close			= xs_tcp_shutdown,
 	.destroy		= xs_destroy,
 	.set_connect_timeout	= xs_tcp_set_connect_timeout,
+	.set_path_timeout	= xs_tcp_set_path_timeout,
 	.print_stats		= xs_tcp_print_stats,
 	.enable_swap		= xs_enable_swap,
 	.disable_swap		= xs_disable_swap,

@@ -163,9 +163,9 @@ config NFS_MCHANNEL
 	select SUNRPC_MCHANNEL
 	default y
 	help
-	  This option adds the "nconnect=" and "mchannel" mount options.
-	  They let one NFS mount use several TCP connections, and the
-	  additional server addresses that a mchannel-capable server
+	  This option adds the "nconnect=", "mchannel" and "mchannel_timeo="
+	  mount options. They let one NFS mount use several TCP connections,
+	  and the additional server addresses that a mchannel-capable server
 	  advertises, and fail RPC requests over to a working path when a
 	  network path is lost. See
 	  <file:Documentation/filesystems/nfs/nfs-multipath.txt>.
