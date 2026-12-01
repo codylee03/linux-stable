@@ -21,6 +21,12 @@ Mount options:
 		Default 1. Useful on its own to use more than one
 		connection, or together with "mchannel".
 
+  mchannel_timeo=N
+		Declare a network path dead after N seconds (1 to 3600)
+		without TCP progress, instead of waiting for a major RPC
+		timeout. 0 (the default) keeps the old behaviour. See
+		"Failure detection" below.
+
 Both options apply to the nfs_client, which is shared by all mounts of
 the same server with the same NFS version; the first mount decides.
 
@@ -62,10 +68,29 @@ How failover works (net/sunrpc):
   - If every connection is offline the client behaves as before: hard
     mounts keep retrying, soft mounts time out.
 
-Failure detection time is governed by the usual timeo/retrans options,
-because a dead path is declared on a major timeout. With TCP the default
-(timeo=600,retrans=2) means about 3 minutes; for faster failover use for
-example "timeo=50,retrans=1" (about 10 seconds).
+Failure detection:
+
+  Without "mchannel_timeo", a dead path is declared on a major RPC
+  timeout, so the time is governed by the usual timeo/retrans options.
+  With TCP the default (timeo=600,retrans=2) means about 3 minutes.
+  Lowering timeo speeds this up but applies to every request, so a
+  server that is merely slow can make the client fail over and
+  retransmit needlessly.
+
+  With "mchannel_timeo=N" each connection sets TCP_USER_TIMEOUT to N
+  seconds and TCP keepalive to N/2 seconds of idle time followed by two
+  probes N/4 seconds apart. When TCP gives up on the peer (no ACK for N
+  seconds while data is outstanding, or no answer to the keepalive
+  probes on an idle connection), the socket reports ETIMEDOUT, the
+  connection is marked offline and its requests move to another path at
+  once, independently of timeo. A slow server that keeps acknowledging
+  at the TCP level is not affected. For example, with
+  "mchannel_timeo=5" and the default timeo, the test in
+  tools/testing/nfs-multipath fails over in about 5 seconds.
+
+  A reasonable value is a few times the round trip time plus the time
+  the network needs to reroute; values below 5 seconds can trip over
+  short congestion stalls.
 
 Offline connections show up in /proc/self/mountstats as an
 "xprt-state: offline" line after the connection's "xprt:" line, and the
@@ -74,7 +99,7 @@ online".
 
 Example:
 
-  mount -t nfs -o vers=4.2,mchannel,nconnect=2,timeo=50,retrans=1 \
+  mount -t nfs -o vers=4.2,mchannel,nconnect=2,mchannel_timeo=10 \
 	server:/export /mnt
 
 

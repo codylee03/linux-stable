@@ -26,7 +26,10 @@ BLK_DEV_INITRD, DEVTMPFS.
   grep '###' log.txt
 
 The optional fourth argument replaces the "timeo=50,retrans=1" part of
-the mount options of step 2, e.g. "timeo=600,retrans=2".
+the mount options of step 2, e.g. "timeo=600,retrans=2". To test the
+TCP-level dead path detection with the default timeo/retrans:
+
+  ./run.sh /path/to/bzImage 3,4.0,4.1,4.2 log-fast.txt mchannel_timeo=5
 
 Two VMs with emulated NICs
 --------------------------

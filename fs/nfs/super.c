@@ -104,6 +104,7 @@ enum {
 	Opt_mountvers,
 	Opt_minorversion,
 	Opt_nconnect,
+	Opt_mchannel_timeo,
 
 	/* Mount options that take string arguments */
 	Opt_nfsvers,
@@ -172,6 +173,7 @@ static const match_table_t nfs_mount_option_tokens = {
 	{ Opt_mountvers, "mountvers=%s" },
 	{ Opt_minorversion, "minorversion=%s" },
 	{ Opt_nconnect, "nconnect=%s" },
+	{ Opt_mchannel_timeo, "mchannel_timeo=%s" },
 
 	{ Opt_nfsvers, "nfsvers=%s" },
 	{ Opt_nfsvers, "vers=%s" },
@@ -688,6 +690,9 @@ static void nfs_show_mount_options(struct seq_file *m, struct nfs_server *nfss,
 				   clp->cl_multipath->nconnect);
 		if (clp->cl_multipath->discover)
 			seq_printf(m, ",mchannel");
+		if (clp->cl_multipath->path_timeo)
+			seq_printf(m, ",mchannel_timeo=%u",
+				   clp->cl_multipath->path_timeo);
 	}
 	seq_printf(m, ",sec=%s", nfs_pseudoflavour_to_name(nfss->client->cl_auth->au_flavor));
 
@@ -1392,6 +1397,12 @@ static int nfs_parse_mount_options(char *raw,
 						    NFS_MAX_CONNECTIONS))
 				goto out_invalid_value;
 			mnt->multipath.nconnect = option;
+			break;
+		case Opt_mchannel_timeo:
+			if (nfs_get_option_ul_bound(args, &option, 0,
+						    NFS_MAX_PATH_TIMEO))
+				goto out_invalid_value;
+			mnt->multipath.path_timeo = option;
 			break;
 		case Opt_acregmin:
 			if (nfs_get_option_ul(args, &option))

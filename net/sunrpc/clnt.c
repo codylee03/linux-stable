@@ -2096,7 +2096,8 @@ call_connect(struct rpc_task *task)
 			rpc_exit(task, -ENOTCONN);
 			return;
 		}
-		if (rpc_task_failover(task, false))
+		if (rpc_task_failover(task,
+				test_bit(XPRT_PATH_DEAD, &xprt->state)))
 			return;
 		xprt_connect(task);
 	}
@@ -2384,6 +2385,14 @@ call_status(struct rpc_task *task)
 		rpc_delay(task, 3*HZ);
 		/* fall through */
 	case -ETIMEDOUT:
+		/*
+		 * The socket (not the RPC timer) timed out: the path is
+		 * dead, so don't wait for a major timeout to fail over.
+		 */
+		if (status == -ETIMEDOUT &&
+		    test_bit(XPRT_PATH_DEAD, &task->tk_xprt->state) &&
+		    rpc_task_failover(task, true))
+			break;
 		task->tk_action = call_timeout;
 		break;
 	case -ECONNREFUSED:
@@ -2949,6 +2958,7 @@ int rpc_clnt_add_xprt(struct rpc_clnt *clnt,
 	struct rpc_xprt *xprt;
 	unsigned long connect_timeout;
 	unsigned long reconnect_timeout;
+	unsigned int path_timeout;
 	unsigned char resvport;
 	int ret = 0;
 
@@ -2963,6 +2973,7 @@ int rpc_clnt_add_xprt(struct rpc_clnt *clnt,
 	resvport = xprt->resvport;
 	connect_timeout = xprt->connect_timeout;
 	reconnect_timeout = xprt->max_reconnect_timeout;
+	path_timeout = xprt->path_timeout;
 	rcu_read_unlock();
 
 	xprt = xprt_create_transport(xprtargs);
@@ -2975,6 +2986,8 @@ int rpc_clnt_add_xprt(struct rpc_clnt *clnt,
 		xprt->ops->set_connect_timeout(xprt,
 				connect_timeout,
 				reconnect_timeout);
+	if (path_timeout && xprt->ops->set_path_timeout != NULL)
+		xprt->ops->set_path_timeout(xprt, path_timeout);
 
 	rpc_xprt_switch_set_roundrobin(xps);
 	if (setup) {
@@ -3053,6 +3066,39 @@ rpc_set_connect_timeout(struct rpc_clnt *clnt,
 			&timeout);
 }
 EXPORT_SYMBOL_GPL(rpc_set_connect_timeout);
+
+static int
+rpc_xprt_set_path_timeout(struct rpc_clnt *clnt,
+		struct rpc_xprt *xprt,
+		void *data)
+{
+	unsigned int *path_timeout = data;
+
+	if (xprt->ops->set_path_timeout)
+		xprt->ops->set_path_timeout(xprt, *path_timeout);
+	return 0;
+}
+
+/**
+ * rpc_set_path_timeout - Set how fast a dead network path is detected
+ * @clnt: pointer to struct rpc_clnt
+ * @path_timeout: milliseconds, or 0 to derive it from the RPC timeout
+ *
+ * Sets the time after which the transports of @clnt give up on a peer
+ * that does not acknowledge data or keepalive probes (TCP_USER_TIMEOUT
+ * and TCP keepalive). The transport is then disconnected and, on a
+ * multipath client, its requests fail over to another transport without
+ * waiting for a major RPC timeout. Transports added to @clnt later
+ * inherit the setting.
+ */
+void
+rpc_set_path_timeout(struct rpc_clnt *clnt, unsigned int path_timeout)
+{
+	rpc_clnt_iterate_for_each_xprt(clnt,
+			rpc_xprt_set_path_timeout,
+			&path_timeout);
+}
+EXPORT_SYMBOL_GPL(rpc_set_path_timeout);
 
 void rpc_clnt_xprt_switch_put(struct rpc_clnt *clnt)
 {

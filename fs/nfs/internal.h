@@ -73,6 +73,8 @@ struct nfs_clone_mount {
 
 /* Maximum number of connections per server address ("nconnect") */
 #define NFS_MAX_CONNECTIONS	16
+/* Maximum "mchannel_timeo" in seconds */
+#define NFS_MAX_PATH_TIMEO	3600
 /* Maximum number of server addresses learned by multipath discovery */
 #define NFS_MAX_TRUNK_ADDRS	8
 
@@ -84,6 +86,7 @@ struct nfs_clone_mount {
  */
 struct nfs_multipath {
 	unsigned int		nconnect;
+	unsigned int		path_timeo;	/* secs, "mchannel_timeo" */
 	bool			discover;
 	unsigned long		flags;
 #define NFS_MPATH_DISCOVERED	0	/* discovery has run */
