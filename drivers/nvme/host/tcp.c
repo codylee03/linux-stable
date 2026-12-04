@@ -1690,6 +1690,15 @@ static void nvme_tcp_stop_queue_nowait(struct nvme_ctrl *nctrl, int qid)
 	mutex_lock(&queue->queue_lock);
 	if (test_and_clear_bit(NVME_TCP_Q_LIVE, &queue->flags))
 		__nvme_tcp_stop_queue(queue);
+	else if (test_bit(NVME_TCP_Q_ALLOCATED, &queue->flags))
+		/*
+		 * Already stopped, e.g. by the timeout handler while the
+		 * controller was connecting. queue_rq may have kicked
+		 * io_work again since then, so make sure it is not running
+		 * before the caller cancels the requests and frees the
+		 * queue.
+		 */
+		cancel_work_sync(&queue->io_work);
 	mutex_unlock(&queue->queue_lock);
 }
 
