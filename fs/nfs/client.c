@@ -181,7 +181,8 @@ struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *cl_init)
 	clp->cl_rpcclient = ERR_PTR(-EINVAL);
 
 	if (cl_init->multipath &&
-	    (cl_init->multipath->nconnect > 1 || cl_init->multipath->discover)) {
+	    (cl_init->multipath->nconnect > 1 || cl_init->multipath->discover ||
+	     cl_init->multipath->path_timeo)) {
 		err = -ENOMEM;
 		clp->cl_multipath = kmemdup(cl_init->multipath,
 				sizeof(*clp->cl_multipath), GFP_KERNEL);

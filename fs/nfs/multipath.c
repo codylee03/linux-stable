@@ -4,6 +4,8 @@
  *
  * Adds extra transports to an nfs_client's RPC client:
  *  - "nconnect=N": N connections to each server address;
+ *  - "mchannel_timeo=N": declare a network path dead after N seconds
+ *    without TCP progress, instead of waiting for a major RPC timeout;
  *  - "mchannel": additional server addresses that the server advertises
  *    itself, much like SMB3 multichannel. NFSv4.1+ clients read them from
  *    the fs_locations attribute (see nfs4client.c); NFSv3 and NFSv4.0
@@ -31,7 +33,9 @@
  * nfs_multipath_add_conns - Add "nconnect" connections to the primary address
  * @clp: nfs_client whose cl_rpcclient has just been set up
  *
- * The extra connections are added without any test and connect lazily.
+ * Also applies "mchannel_timeo" to the primary transport; the transports
+ * that are added later inherit it. The extra connections are added
+ * without any test and connect lazily.
  */
 void nfs_multipath_add_conns(struct nfs_client *clp)
 {
@@ -45,7 +49,12 @@ void nfs_multipath_add_conns(struct nfs_client *clp)
 	};
 	unsigned int i;
 
-	if (mp == NULL || mp->nconnect < 2)
+	if (mp == NULL)
+		return;
+	if (mp->path_timeo)
+		rpc_set_path_timeout(clp->cl_rpcclient,
+				     mp->path_timeo * MSEC_PER_SEC);
+	if (mp->nconnect < 2)
 		return;
 	if (clp->cl_proto != XPRT_TRANSPORT_TCP) {
 		pr_warn("NFS: %s: nconnect needs proto=tcp, ignored\n",
