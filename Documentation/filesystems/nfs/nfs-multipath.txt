@@ -1,0 +1,164 @@
+NFS multipath and NIC failover
+==============================
+
+With the "mchannel" mount option an NFS client opens a connection over
+every network path to the server, spreads requests over them, and keeps
+working when a path (a NIC, a cable, a switch) fails. The paths are not
+configured on the client: the server advertises the addresses that reach
+it while the client talks to it, much like SMB3 multichannel. This works
+for NFSv3, NFSv4.0, NFSv4.1 and NFSv4.2 over TCP.
+
+The client and the server side are built in by separate options, both
+default y, so either side can be left out:
+
+  CONFIG_NFS_MCHANNEL	The client mount options below, and the
+			transport failover in net/sunrpc that they use
+			(CONFIG_SUNRPC_MCHANNEL). Without it the mount
+			options are not recognized.
+
+  CONFIG_NFSD_MCHANNEL	The knfsd side: address advertisement, the
+			NFS_MPATH program, multipath_addrs, and back
+			channel failover. Without it knfsd advertises no
+			addresses, and a mchannel client keeps the one
+			path it mounted with.
+
+
+Client
+------
+
+Mount options:
+
+  mchannel	Ask the server for its other addresses and add a path to
+		each of them. Off by default ("nomchannel").
+
+  nconnect=N	Open N TCP connections (1 to 16) to each server address.
+		Default 1. Useful on its own to use more than one
+		connection, or together with "mchannel".
+
+Both options apply to the nfs_client, which is shared by all mounts of
+the same server with the same NFS version; the first mount decides.
+
+How paths are discovered:
+
+  NFSv4.1, v4.2	After the mount, the client reads the fs_locations
+		attribute of the export root. The server lists its own
+		addresses there (RFC 8881, section 11.5, trunking
+		discovery). Each address is verified with EXCHANGE_ID: it
+		is used only if the server reports the same client ID,
+		server owner and server scope, i.e. it is the same server.
+		The new connections are then bound to the session for both
+		the fore channel and the back channel.
+
+  NFSv3, v4.0	These versions have no protocol field for this, so the
+		client asks the NFS_MPATH side-band RPC program (program
+		0x20000801, version 1, see include/linux/nfs_mpath.h),
+		which knfsd serves on the NFS port: GETIFADDRS (procedure
+		2, addresses with link speeds), or GETADDRS (procedure 1)
+		on a server without it. Each address is tested with a NULL
+		ping before it is used.
+
+Path selection:
+
+  - Addresses of a different address family than the mount address,
+    IPv6 link-local addresses and duplicates are ignored. Up to 16
+    advertised addresses are considered.
+  - Only the fastest paths are used, as in SMB3 multichannel. knfsd
+    reports the link speed of the interface behind each address
+    (NFS_MPATH procedure GETIFADDRS; NFSv4.1+ clients call it too,
+    because fs_locations cannot carry a speed), and the client keeps
+    only the addresses whose speed equals the highest one reported, the
+    mount address included. The mount address itself is always used.
+    If no speed is known (an older server, or NICs that do not report
+    one) every address is used.
+  - The remaining addresses are tested in the order the server listed
+    them, until 8 of them have been added; an address that fails the
+    test does not count, so a later one takes its place.
+
+Paths are found by the routing table: give each server NIC an address
+on a different subnet that the client reaches through a different local
+NIC.
+
+How failover works (net/sunrpc):
+
+  - All connections of a client share one rpc_xprt_switch; new requests
+    go round-robin over the connections that are online.
+  - A connection is marked offline when connecting fails, when the
+    network reports it unreachable, or on a major RPC timeout, provided
+    that another connection is still online. Requests that were waiting
+    on it are restarted on another connection. For NFSv4.1+ the session
+    slot is kept, so a request that the server already executed is
+    answered from the session reply cache.
+  - An offline connection is probed with a NULL ping every 5 seconds
+    while the mount is in use, and rejoins as soon as the probe (or any
+    reply) succeeds.
+  - If every connection is offline the client behaves as before: hard
+    mounts keep retrying, soft mounts time out.
+
+Failure detection time is governed by the usual timeo/retrans options,
+because a dead path is declared on a major timeout. With TCP the default
+(timeo=600,retrans=2) means about 3 minutes; for faster failover use for
+example "timeo=50,retrans=1" (about 10 seconds).
+
+Offline connections show up in /proc/self/mountstats as an
+"xprt-state: offline" line after the connection's "xprt:" line, and the
+kernel log reports "RPC: xprt ... offline, failing over" and "... back
+online".
+
+Example:
+
+  mount -t nfs -o vers=4.2,mchannel,nconnect=2,timeo=50,retrans=1 \
+	server:/export /mnt
+
+
+Server (knfsd)
+--------------
+
+knfsd advertises addresses as controlled by /proc/fs/nfsd/multipath_addrs:
+
+  auto		All non-loopback, non-link-local addresses of the server's
+		network namespace (default).
+  off		Advertise nothing; clients keep a single path.
+  ADDR ...	Advertise exactly these addresses (space separated).
+
+Reading the file shows the current setting and the addresses that are
+advertised:
+
+  # cat /proc/fs/nfsd/multipath_addrs
+  auto: 10.0.1.1 10.0.2.1
+  # echo "10.0.1.1 10.0.2.1" > /proc/fs/nfsd/multipath_addrs
+
+For NFSv4.1+ the addresses are only reported in fs_locations for exports
+without "refer=" or "replicas=" locations, and only to NFSv4.1+ clients.
+
+Back channel failover: when a callback (for example a delegation recall)
+fails without a reply because its connection's path is dead, and the
+client has bound the back channel to another connection, knfsd moves the
+back channel to that connection and resends the callback. A connection
+that is bound to the session a second time with BIND_CONN_TO_SESSION has
+its direction updated instead of being added twice.
+
+
+Limitations
+-----------
+
+  - NFSv3 non-idempotent replays (known limitation). knfsd matches its
+    duplicate request cache on the client address, port and XID, and a
+    request that fails over to another path has a different source
+    address and port (and a new XID). So if a non-idempotent request
+    (CREATE, MKDIR, SYMLINK, LINK, REMOVE, RMDIR, RENAME) was executed by
+    the server but its reply was lost when the path died, the retransmit
+    on the surviving path is executed again. The data is not damaged, but
+    the application may see a spurious error, e.g. ENOENT from a REMOVE
+    or RENAME that actually succeeded, or EEXIST from an exclusive CREATE,
+    MKDIR or LINK. Only the requests in flight at the moment of the
+    failure are exposed. Idempotent requests (READ, WRITE, GETATTR, ...)
+    are not affected, and neither are NFSv4.1 and v4.2, whose session
+    reply cache gives exactly-once semantics across connections. NFSv4.0
+    is affected in the same way as NFSv3 for non-idempotent operations
+    other than those protected by open/lock sequence ids.
+  - NFSv3 locking (NLM/lockd) and NFSv4.0 callbacks still use a single
+    path (the mount address).
+  - Discovery runs once, when the nfs_client is created. Addresses added
+    to the server later are not picked up until the next mount of a new
+    nfs_client.
+  - TCP only (no UDP, no RDMA).

@@ -15,6 +15,14 @@ config SUNRPC_SWAP
 	bool
 	depends on SUNRPC
 
+config SUNRPC_MCHANNEL
+	bool
+	depends on SUNRPC
+	help
+	  Fail RPC requests over between the transports of an rpc_clnt
+	  that has more than one, when the network path of a transport
+	  is lost. Selected by NFS_MCHANNEL.
+
 config RPCSEC_GSS_KRB5
 	tristate "Secure RPC: Kerberos V mechanism"
 	depends on SUNRPC && CRYPTO

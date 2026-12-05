@@ -61,6 +61,26 @@ struct readdir_cd {
 
 
 extern struct svc_program	nfsd_program;
+
+/* multipath.c */
+struct nfsd_net;
+#ifdef CONFIG_NFSD_MCHANNEL
+extern struct svc_program	nfsd_mpath_program;
+int nfsd_mpath_get_addrs(struct net *net, struct sockaddr_storage *addrs,
+			 int max);
+void nfsd_mpath_init_net(struct nfsd_net *nn);
+ssize_t nfsd_mpath_write(struct net *net, char *buf, size_t size);
+#else
+static inline int nfsd_mpath_get_addrs(struct net *net,
+				       struct sockaddr_storage *addrs, int max)
+{
+	return 0;
+}
+
+static inline void nfsd_mpath_init_net(struct nfsd_net *nn)
+{
+}
+#endif /* CONFIG_NFSD_MCHANNEL */
 extern const struct svc_version	nfsd_version2, nfsd_version3,
 				nfsd_version4;
 extern struct mutex		nfsd_mutex;

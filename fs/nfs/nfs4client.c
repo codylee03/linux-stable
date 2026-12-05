@@ -384,6 +384,142 @@ int nfs41_init_client(struct nfs_client *clp)
 
 #endif	/* CONFIG_NFS_V4_1 */
 
+#if IS_ENABLED(CONFIG_NFS_V4_1) && IS_ENABLED(CONFIG_NFS_MCHANNEL)
+static int nfs41_setup_xprt_backchannel(struct rpc_clnt *clnt,
+					struct rpc_xprt *xprt, void *data)
+{
+	struct rpc_xprt *main_xprt = data;
+
+	if (xprt == main_xprt || xprt->bc_serv)
+		return 0;
+	if (xprt_setup_backchannel(xprt, NFS41_BC_MIN_CALLBACKS) == 0)
+		xprt->bc_serv = main_xprt->bc_serv;
+	return 0;
+}
+
+/*
+ * Let every transport of a multipath NFSv4.1 client carry the session's
+ * back channel, so that callbacks survive the loss of the path that the
+ * session was created on.
+ */
+static void nfs41_init_multipath_backchannel(struct nfs_client *clp)
+{
+	struct rpc_xprt *main_xprt;
+	struct rpc_cred *cred;
+
+	if (!nfs4_has_session(clp))
+		return;
+	rcu_read_lock();
+	main_xprt = xprt_get(rcu_dereference(clp->cl_rpcclient->cl_xprt));
+	rcu_read_unlock();
+	if (main_xprt == NULL)
+		return;
+	if (main_xprt->bc_serv &&
+	    (clp->cl_session->flags & SESSION4_BACK_CHAN))
+		rpc_clnt_iterate_for_each_xprt(clp->cl_rpcclient,
+				nfs41_setup_xprt_backchannel, main_xprt);
+	xprt_put(main_xprt);
+
+	cred = nfs4_get_clid_cred(clp);
+	nfs4_proc_bind_extra_conns_to_session(clp, cred);
+	if (cred)
+		put_rpccred(cred);
+}
+
+/*
+ * NFSv4.1+ multipath discovery: the server advertises the addresses that
+ * reach it in the fs_locations attribute of the export root (RFC 8881,
+ * section 11.5). Their link speeds, which fs_locations cannot carry, come
+ * from the NFS_MPATH program if the server supports it. Each address is
+ * verified with EXCHANGE_ID before it is trunked into the session.
+ */
+static void nfs41_multipath_discover_fslocs(struct nfs_server *server,
+					    struct nfs_fh *fh)
+{
+	struct nfs_client *clp = server->nfs_client;
+	struct nfs_multipath *mp = clp->cl_multipath;
+	struct nfs4_fs_locations *locations = NULL;
+	struct nfs_mpath_addrs *addrs = NULL;
+	struct page *page = NULL;
+	int i, j, status;
+
+	if (mp == NULL || !mp->discover || !nfs4_has_session(clp) ||
+	    clp->cl_mvops->session_trunk == NULL)
+		return;
+	if (clp->cl_proto != XPRT_TRANSPORT_TCP) {
+		pr_warn("NFS: %s: mchannel needs proto=tcp, ignored\n",
+			clp->cl_hostname);
+		return;
+	}
+	if (test_and_set_bit(NFS_MPATH_DISCOVERED, &mp->flags))
+		return;
+
+	page = alloc_page(GFP_KERNEL);
+	locations = kzalloc(sizeof(*locations), GFP_KERNEL);
+	addrs = kzalloc(sizeof(*addrs), GFP_KERNEL);
+	if (page == NULL || locations == NULL || addrs == NULL)
+		goto out;
+
+	status = nfs41_proc_fs_locations_fh(server, fh, locations, page);
+	if (status != 0) {
+		dprintk("%s: fs_locations failed: %d\n", __func__, status);
+		goto out;
+	}
+	for (i = 0; i < locations->nlocations; i++) {
+		const struct nfs4_fs_location *loc = &locations->locations[i];
+
+		for (j = 0; j < loc->nservers; j++)
+			nfs_multipath_add_addr_str(clp, addrs,
+					loc->servers[j].data,
+					loc->servers[j].len, 0);
+	}
+	if (addrs->naddrs) {
+		struct nfs4_add_xprt_data xprtdata = {
+			.clp = clp,
+			.cred = nfs4_get_clid_cred(clp),
+		};
+
+		nfs_multipath_get_speeds(clp, addrs);
+		nfs_multipath_add_addrs(clp, addrs,
+				clp->cl_mvops->session_trunk, &xprtdata);
+		if (xprtdata.cred)
+			put_rpccred(xprtdata.cred);
+		nfs41_init_multipath_backchannel(clp);
+	} else
+		pr_info("NFS: %s: server advertised no additional "
+			"addresses\n", clp->cl_hostname);
+out:
+	kfree(addrs);
+	kfree(locations);
+	if (page)
+		__free_page(page);
+}
+#else
+static void nfs41_init_multipath_backchannel(struct nfs_client *clp)
+{
+}
+
+static void nfs41_multipath_discover_fslocs(struct nfs_server *server,
+					    struct nfs_fh *fh)
+{
+}
+#endif /* CONFIG_NFS_V4_1 && CONFIG_NFS_MCHANNEL */
+
+/*
+ * Set up the transports requested by the "nconnect" and "mchannel"
+ * mount options on a newly created NFSv4 client.
+ */
+static void nfs4_init_multipath(struct nfs_client *clp)
+{
+	if (clp->cl_multipath == NULL)
+		return;
+	nfs_multipath_add_conns(clp);
+	if (clp->cl_minorversion == 0)
+		nfs_multipath_discover_mpath(clp);
+	else
+		nfs41_init_multipath_backchannel(clp);
+}
+
 /*
  * Initialize the minor version specific parts of an NFS4 client record
  */
@@ -433,7 +569,8 @@ struct nfs_client *nfs4_init_client(struct nfs_client *clp,
 		 * won't try to use it.
 		 */
 		nfs_mark_client_ready(clp, -EPERM);
-	}
+	} else
+		nfs4_init_multipath(clp);
 	clear_bit(NFS_CS_TSM_POSSIBLE, &clp->cl_flags);
 	nfs_put_client(clp);
 	return old;
@@ -803,7 +940,12 @@ static bool nfs4_cb_match_client(const struct sockaddr *addr,
 		return false;
 
 	/* Match only the IP address, not the port number */
-	return rpc_cmp_addr(addr, clap);
+	if (rpc_cmp_addr(addr, clap))
+		return true;
+
+	/* NFSv4.1+ callbacks may arrive on any trunked transport */
+	return minorversion != 0 && !IS_ERR(clp->cl_rpcclient) &&
+		rpc_clnt_xprt_switch_has_addr(clp->cl_rpcclient, addr);
 }
 
 /*
@@ -860,7 +1002,8 @@ static int nfs4_set_client(struct nfs_server *server,
 		const size_t addrlen,
 		const char *ip_addr,
 		int proto, const struct rpc_timeout *timeparms,
-		u32 minorversion, struct net *net)
+		u32 minorversion, struct net *net,
+		const struct nfs_multipath *multipath)
 {
 	struct nfs_client_initdata cl_init = {
 		.hostname = hostname,
@@ -872,6 +1015,7 @@ static int nfs4_set_client(struct nfs_server *server,
 		.minorversion = minorversion,
 		.net = net,
 		.timeparms = timeparms,
+		.multipath = multipath,
 	};
 	struct nfs_client *clp;
 
@@ -1073,7 +1217,8 @@ static int nfs4_init_server(struct nfs_server *server,
 			data->nfs_server.protocol,
 			&timeparms,
 			data->minorversion,
-			data->net);
+			data->net,
+			&data->multipath);
 	if (error < 0)
 		return error;
 
@@ -1120,6 +1265,8 @@ struct nfs_server *nfs4_create_server(struct nfs_mount_info *mount_info,
 	if (error < 0)
 		goto error;
 
+	nfs41_multipath_discover_fslocs(server, mount_info->mntfh);
+
 	return server;
 
 error:
@@ -1158,7 +1305,8 @@ struct nfs_server *nfs4_create_referral_server(struct nfs_clone_mount *data,
 				XPRT_TRANSPORT_RDMA,
 				parent_server->client->cl_timeout,
 				parent_client->cl_mvops->minor_version,
-				parent_client->cl_net);
+				parent_client->cl_net,
+				parent_client->cl_multipath);
 	if (!error)
 		goto init_server;
 #endif	/* IS_ENABLED(CONFIG_SUNRPC_XPRT_RDMA) */
@@ -1171,7 +1319,8 @@ struct nfs_server *nfs4_create_referral_server(struct nfs_clone_mount *data,
 				XPRT_TRANSPORT_TCP,
 				parent_server->client->cl_timeout,
 				parent_client->cl_mvops->minor_version,
-				parent_client->cl_net);
+				parent_client->cl_net,
+				parent_client->cl_multipath);
 	if (error < 0)
 		goto error;
 
@@ -1266,7 +1415,7 @@ int nfs4_update_server(struct nfs_server *server, const char *hostname,
 	set_bit(NFS_MIG_TSM_POSSIBLE, &server->mig_status);
 	error = nfs4_set_client(server, hostname, sap, salen, buf,
 				clp->cl_proto, clnt->cl_timeout,
-				clp->cl_minorversion, net);
+				clp->cl_minorversion, net, clp->cl_multipath);
 	clear_bit(NFS_MIG_TSM_POSSIBLE, &server->mig_status);
 	if (error != 0) {
 		nfs_server_insert_lists(server);

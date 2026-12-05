@@ -157,6 +157,23 @@ config NFS_V4_SECURITY_LABEL
 	depends on NFS_V4_2 && SECURITY
 	default y
 
+config NFS_MCHANNEL
+	bool "NFS client support for multiple connections and paths (mchannel)"
+	depends on NFS_FS
+	select SUNRPC_MCHANNEL
+	default y
+	help
+	  This option adds the "nconnect=" and "mchannel" mount options.
+	  They let one NFS mount use several TCP connections, and the
+	  additional server addresses that a mchannel-capable server
+	  advertises, and fail RPC requests over to a working path when a
+	  network path is lost. See
+	  <file:Documentation/filesystems/nfs/nfs-multipath.txt>.
+
+	  If you say N, these mount options are not recognized.
+
+	  If unsure, say Y.
+
 config ROOT_NFS
 	bool "Root file system on NFS"
 	depends on NFS_FS=y && IP_PNP
