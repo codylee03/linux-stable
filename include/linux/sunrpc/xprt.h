@@ -142,6 +142,8 @@ struct rpc_xprt_ops {
 	void		(*set_connect_timeout)(struct rpc_xprt *xprt,
 					unsigned long connect_timeout,
 					unsigned long reconnect_timeout);
+	void		(*set_path_timeout)(struct rpc_xprt *xprt,
+					unsigned int path_timeout);
 	void		(*print_stats)(struct rpc_xprt *xprt, struct seq_file *seq);
 	int		(*enable_swap)(struct rpc_xprt *xprt);
 	void		(*disable_swap)(struct rpc_xprt *xprt);
@@ -211,6 +213,8 @@ struct rpc_xprt {
 	struct list_head	xprt_switch;
 	unsigned long		offline_probe;	/* jiffies of next probe of an
 						   offline transport */
+	unsigned int		path_timeout;	/* msecs to declare the network
+						   path dead, 0: from timeo */
 
 	/*
 	 * Connection of transports
@@ -403,6 +407,7 @@ void			xprt_unlock_connect(struct rpc_xprt *, void *);
 #define XPRT_CLOSING		(6)
 #define XPRT_CONGESTED		(9)
 #define XPRT_OFFLINE		(11)
+#define XPRT_PATH_DEAD		(12)
 
 static inline void xprt_set_connected(struct rpc_xprt *xprt)
 {
